@@ -22,10 +22,6 @@ Download the [FLAME-v2s checkpoint and configuration (v0.2.0)](https://github.co
 The inference and evaluation scripts detect v2s from the checkpoint and generate
 the extra image views automatically. Keep the input size at 512 pixels.
 
-If you previously downloaded [v0.1.0](https://github.com/phoenixnir/FLAME/releases/tag/v0.1.0),
-the weights have the same filename. Save a copy before running these commands
-if you need the earlier weights. The JSON configuration is unchanged.
-
 Run from the repository root.
 
 ```bash
