@@ -18,13 +18,13 @@ Prepare the SAM2 base checkpoint:
 FLAME/sam2configs/sam2.1_hiera_base_plus.pt
 ```
 
-Download the released FLAME checkpoint and matching model config from GitHub Releases:
+Download the [FLAME-v2s checkpoint and configuration (v0.2.0)](https://github.com/phoenixnir/FLAME/releases/tag/v0.2.0).
+The inference and evaluation scripts detect v2s from the checkpoint and generate
+the extra image views automatically. Keep the input size at 512 pixels.
 
-- Release page: https://github.com/phoenixnir/FLAME/releases/tag/v0.2.0
-- FLAME checkpoint: https://github.com/phoenixnir/FLAME/releases/download/v0.2.0/flame_g2_ladmulti_sam2.pth
-- Model config: https://github.com/phoenixnir/FLAME/releases/download/v0.2.0/model_params.json
+Back up any existing checkpoint before running these commands.
 
-Example:
+Run from the repository root.
 
 ```bash
 mkdir -p FLAME/checkpoints
@@ -34,10 +34,11 @@ wget -O FLAME/checkpoints/model_params.json \
   https://github.com/phoenixnir/FLAME/releases/download/v0.2.0/model_params.json
 ```
 
-Checkpoint SHA256:
+SHA-256 checksums
 
 ```text
 0a7925ea975cef27c0b4ae1fd881d844533b42af427402834cdc9f0950b5a3b8  flame_g2_ladmulti_sam2.pth
+e46391983ca732313d1dc306e14ef3799c67a5bdf899a54a5fac8fef7e87ed42  model_params.json
 ```
 
 ## 3. Prepare data
@@ -88,7 +89,7 @@ python FLAME/train.py --help
 ```bash
 python FLAME/test_dataset.py \
   --dataset /path/to/dataset \
-  --model /path/to/flame_checkpoint.pth \
+  --model FLAME/checkpoints/flame_g2_ladmulti_sam2.pth \
   --config FLAME/checkpoints/model_params.json \
   --output FLAME/outputs/eval_run \
   --device cuda
@@ -101,7 +102,7 @@ python FLAME/test.py \
   --image path/to/edited_image.png \
   --source path/to/original_image.png \
   --mask path/to/ground_truth_mask.png \
-  --model /path/to/flame_checkpoint.pth \
+  --model FLAME/checkpoints/flame_g2_ladmulti_sam2.pth \
   --config FLAME/checkpoints/model_params.json \
   --output FLAME/outputs/prediction.png \
   --device cuda
