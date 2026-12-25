@@ -4,8 +4,8 @@ https://github.com/phoenixnir/FLAME
 
 This repository includes the SAM 2.1 Hiera Base Plus configuration
 (FLAME/sam2configs/sam2.1_hiera_b+.yaml) from Meta's SAM 2 project.
-The v0.1.0 FLAME checkpoint also includes parameters for the SAM 2 mask
-decoder's IoU prediction head.
+The v0.1.0 and v0.2.0 FLAME checkpoints include parameters for the
+SAM 2 mask decoder's IoU prediction head.
 SAM 2 is distributed under the Apache License, Version 2.0.
 https://github.com/facebookresearch/sam2
 
