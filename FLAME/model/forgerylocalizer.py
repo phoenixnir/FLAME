@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Model wrapper integrating SAM2 with FerretNet for Ferret-SAM localization."""
 
 from __future__ import annotations
@@ -9,12 +10,13 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
+from utils.sam_utils import SAM2Transforms
 from sam2.build_sam import build_sam2
 from sam2.modeling.backbones.image_encoder import ImageEncoder
 from sam2.modeling.sam.mask_decoder import MaskDecoder
 from sam2.modeling.sam.prompt_encoder import PromptEncoder
 from sam2.modeling.sam2_base import SAM2Base
-from sam2.utils.transforms import SAM2Transforms
 from torchvision.ops import roi_align
 from torchvision.transforms import v2
 
@@ -2493,7 +2495,7 @@ class ForgeryLocalizer(nn.Module):
         train_sam_iou: bool,
     ) -> None:
         """Initialize the original SAM2.1 backend."""
-        sam: SAM2Base = build_sam2(sam_config, sam_checkpoint)
+        sam: SAM2Base = build_sam2(sam_config, sam_checkpoint, device="cpu")
         sam.image_size = self.global_image_size
         self.no_mem_embed = sam.no_mem_embed if hasattr(sam, "no_mem_embed") else None
         self.directly_add_no_mem_embed = getattr(sam, "directly_add_no_mem_embed", False)
@@ -2578,7 +2580,35 @@ class ForgeryLocalizer(nn.Module):
         super().train(mode)
         if mode:
             self.set_frozen_sam_eval()
+            if hasattr(self, "v2s"):
+                for module in self.children():
+                    if module is not self.v2s:
+                        module.eval()
         return self
+
+    def enable_v2s(self):
+        """Attach v2s before matching checkpoint keys. The original backbone stays frozen."""
+        if hasattr(self, "v2s"):
+            return
+        if tuple(self.output_resolution) != (512, 512) or not hasattr(self.ferret_backbone, "lad_multi"):
+            raise ValueError("FLAME-v2s requires the released 512px LAD-multi configuration")
+        device = next(self.parameters()).device
+        self.requires_grad_(False)
+        self.ferret_backbone.lad_multi = MultiLAD(self.ferret_backbone.lad_multi.taus)
+        self.v2s = FLAMERefinement().to(device=device)
+        self.train(self.training)
+
+    def load_state_dict(self, state_dict, strict=True, **kwargs):
+        if any(k.startswith("v2s.") for k in state_dict):
+            self.enable_v2s()
+            # Never leave a randomly initialized head in a partially matched release.
+            missing = set(self.state_dict()).difference(state_dict)
+            missing = {k for k in missing if not k.startswith(
+                ("encoder.", "decoder.", "sam_prompt_encoder.")
+            )}
+            if missing:
+                raise ValueError(f"Incomplete FLAME-v2s state: {sorted(missing)[:4]}")
+        return super().load_state_dict(state_dict, strict=strict, **kwargs)
 
     def _decoder_feature_sizes(self) -> Tuple[Tuple[int, int], List[Tuple[int, int]]]:
         """Return decoder image-embedding and high-res feature spatial sizes."""
@@ -2612,6 +2642,24 @@ class ForgeryLocalizer(nn.Module):
             extras["lad_tau_weights"] = tau_weights
 
     def forward(
+        self,
+        orig: torch.Tensor,
+        streams: Sequence[torch.Tensor] = None,  # Deprecated, kept for compatibility
+        output_extras: bool = False,
+        *,
+        global_image: Optional[torch.Tensor] = None,
+        norm_coords: Optional[torch.Tensor] = None,
+        global_context: Optional[Tuple[Sequence[torch.Tensor], Tuple[int, int]]] = None,
+    ) -> torch.Tensor | Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
+        """Run the original detector or the loaded multi-resolution continuation."""
+        if hasattr(self, "v2s"):
+            return self.v2s(self._forward_base, orig, streams, output_extras)
+        return ForgeryLocalizer._forward_base(
+            self, orig, streams, output_extras,
+            global_image=global_image, norm_coords=norm_coords, global_context=global_context,
+        )
+
+    def _forward_base(
         self,
         orig: torch.Tensor,
         streams: Sequence[torch.Tensor] = None,  # Deprecated, kept for compatibility
@@ -3332,3 +3380,633 @@ class ForgeryLocalizer(nn.Module):
         adapted_proj1 = self.decoder.conv_s1(adapted[1])  # [B, 64, 64, 64]
         high_res_features = [adapted_proj0, adapted_proj1]
         return image_embeddings, high_res_features
+
+
+# FLAME-v2s. Local evidence, Haar detail and compression-aware refinement.
+def resize(x, n):
+    return F.interpolate(x, size=(n, n), mode="bilinear", align_corners=False)
+
+
+class MultiLAD(nn.Module):
+    """Share the RGB squared distance tensor across the four released LAD scales."""
+
+    def __init__(self, taus):
+        super().__init__()
+        self.taus = tuple(taus)
+
+    def forward(self, x):
+        b, c, h, w = x.shape
+        patches = F.unfold(x, 3, padding=1).view(b, c, 9, h, w)
+        neighbors = torch.cat([patches[:, :, :4], patches[:, :, 5:]], dim=2)
+        d = (x[:, :, None] - neighbors).square().sum(dim=1)
+        return torch.stack([(d / (t * t)).tanh().mean(1) for t in self.taus], dim=1)
+
+
+def conv(c, n, k=3, s=1, act=True):
+    return nn.Sequential(
+        nn.Conv2d(c, n, k, s, k // 2, bias=False),
+        nn.BatchNorm2d(n),
+        nn.SiLU() if act else nn.Identity(),
+    )
+
+
+class Res(nn.Module):
+    def __init__(self, c):
+        super().__init__()
+        self.net = nn.Sequential(conv(c, c), conv(c, c, act=False))
+        nn.init.constant_(self.net[-1][1].weight, 0.25)
+
+    def forward(self, x):
+        return F.silu(x + self.net(x))
+
+
+class Noise(nn.Module):
+    """Second-order differences in RGB, retaining orientation, sign and 2x2 phase."""
+
+    def __init__(self):
+        super().__init__()
+        filters = torch.tensor(
+            [
+                [[0, 0, 0], [1, -2, 1], [0, 0, 0]],
+                [[0, 1, 0], [0, -2, 0], [0, 1, 0]],
+                [[1, -1, 0], [-1, 1, 0], [0, 0, 0]],
+                [[1, -2, 1], [-2, 4, -2], [1, -2, 1]],
+            ],
+            dtype=torch.float32,
+        )
+        filters[-1] *= 0.5
+        self.register_buffer(
+            "filters", filters[:, None].repeat(3, 1, 1, 1), persistent=False
+        )
+        self.layers = nn.Sequential(
+            conv(48, 48),
+            Res(48),
+            conv(48, 64, s=2),
+            Res(64),
+            Res(64),
+            conv(64, 96, s=2),
+            Res(96),
+            Res(96),
+        )
+
+    def forward(self, x):
+        with torch.autocast(device_type="cuda", enabled=False):
+            r = F.conv2d(
+                F.pad(x.float(), (1, 1, 1, 1), "reflect"), self.filters, groups=3
+            )
+            feat = F.pixel_unshuffle((r * 35).asinh(), 2)
+        return self.layers(feat)
+
+
+class HaarNoise(Noise):
+    """Model signed within-block and between-block changes before the 512px resize."""
+
+    def forward(self, x):
+        with torch.autocast(device_type="cuda", enabled=False):
+            a, b, c, d = (
+                x[:, :, i::2, j::2] for i, j in ((0, 0), (0, 1), (1, 0), (1, 1))
+            )
+            low = (a + b + c + d) * 0.25
+            lap = low - F.avg_pool2d(low, 3, 1, 1, count_include_pad=False)
+            r = torch.cat(
+                ((a + c - b - d) * 0.5, (a + b - c - d) * 0.5, a + d - b - c, lap),
+                dim=1,
+            )
+            feat = F.pixel_unshuffle((r * 60).asinh(), 2)
+        return self.layers(feat)
+
+
+class Fusion(nn.Module):
+    def __init__(self, high=False):
+        super().__init__()
+        self.noise = HaarNoise() if high else Noise()
+        self.reduce = conv(384, 48, 1)
+        self.fuse = nn.Sequential(conv(96 + 48 + 8, 128), Res(128), Res(128))
+        self.context = nn.Sequential(conv(128, 160, s=2), Res(160), Res(160), Res(160))
+        self.seg = nn.Sequential(conv(288, 96), Res(96), nn.Conv2d(96, 2, 1))
+        self.cls = nn.Sequential(
+            nn.Linear(160 * 3 + 4, 192),
+            nn.LayerNorm(192),
+            nn.GELU(),
+            nn.Dropout(0.15),
+            nn.Linear(192, 1),
+        )
+        nn.init.zeros_(self.seg[-1].weight)
+        nn.init.zeros_(self.seg[-1].bias)
+
+    def forward(self, x, z, e):
+        f = self.noise(x)
+        b = self.reduce(e["forensic_features"].detach())
+        fine = F.avg_pool2d(z.detach().float(), 8)
+        coarse = F.avg_pool2d(e["coarse_mask"].detach().float(), 4)
+        old = e["detection_logit"].detach().float().reshape(-1, 1)
+        quality = e["iou_pred"].detach().float().reshape(-1, 1)
+        p = fine.sigmoid()
+        q = coarse.sigmoid()
+        guide = torch.cat(
+            [fine * 0.2, coarse * 0.2, p, q, p - q, p * (1 - p), q * (1 - q), p * q], 1
+        )
+        local = self.fuse(torch.cat([f, b, guide.to(f.dtype)], 1))
+        context = self.context(local)
+        s = self.seg(torch.cat((local, resize(context, local.shape[-1])), 1)).float()
+        residual, aux = s.chunk(2, dim=1)
+        out = z.float() + resize(residual, 512)
+        # Region-conditioned and scene statistics use the model prediction, never GT.
+        cf = context.float().flatten(2)
+        w = F.avg_pool2d(p, 2).flatten(2)
+        fg = (cf @ w.transpose(1, 2)).squeeze(-1) / w.sum(2).clamp_min(1.0)
+        mu = cf.mean(2)
+        h = torch.cat(
+            [mu, cf.std(2), fg - mu, old * 0.1, quality, w.mean(2), w.amax(2)], 1
+        )
+        score = self.cls(h).float() + old * 0.15
+        return out, score.flatten(), aux
+
+
+class LocalEvidence(nn.Module):
+    """Compare local traces to the image, then fuse with FLAME semantic evidence.
+
+    The auxiliary mask gets no information from the old localization map. It must
+    find a region by the spatial distribution of texture alone.
+    """
+
+    def __init__(self, high=False):
+        super().__init__()
+        self.noise = HaarNoise() if high else Noise()
+        self.relative = nn.InstanceNorm2d(96, affine=True)
+        self.local = nn.Sequential(conv(192, 128, 1), Res(128), Res(128))
+        self.down = nn.Sequential(conv(128, 192, s=2), Res(192), Res(192), Res(192))
+        self.up = nn.Sequential(conv(320, 128, 1), Res(128), Res(128))
+        self.aux = nn.Conv2d(128, 1, 1)
+        self.project = conv(384, 32, 1)
+        self.refine = nn.Sequential(
+            conv(168, 96), Res(96), Res(96), nn.Conv2d(96, 2, 1)
+        )
+        self.det = nn.Sequential(
+            nn.Linear(128 * 3 + 4, 128),
+            nn.LayerNorm(128),
+            nn.SiLU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 1),
+        )
+        nn.init.zeros_(self.refine[-1].weight)
+        nn.init.zeros_(self.refine[-1].bias)
+
+    def forward(self, x, z, e):
+        f = self.noise(x)
+        loc = self.local(torch.cat([f, self.relative(f.float()).to(f.dtype)], 1))
+        deep = self.down(loc)
+        layer = self.up(torch.cat([loc, resize(deep, 64)], 1))
+        evidence = self.aux(layer).float()
+        base = self.project(e["forensic_features"].detach())
+        coarse = F.avg_pool2d(e["coarse_mask"].detach().float(), 4)
+        fine = F.avg_pool2d(z.detach().float(), 8)
+        p, q, s = fine.sigmoid(), coarse.sigmoid(), evidence.sigmoid()
+        guide = torch.cat(
+            [fine * 0.2, coarse * 0.2, p, q, s, p - s, q - s, evidence * 0.25], 1
+        )
+        residual, mix = (
+            self.refine(torch.cat([layer, base, guide.to(layer.dtype)], 1))
+            .float()
+            .chunk(2, 1)
+        )
+        w = resize(mix - 2, 512).sigmoid()
+        out = (1 - w) * z + resize(residual, 512) + w * resize(evidence, 512)
+        h = layer.float().flatten(2)
+        roi = (evidence.flatten(2) * 1.25).softmax(2)
+        target = (h @ roi.transpose(1, 2)).squeeze(2)
+        avg = h.mean(2)
+        old = e["detection_logit"].detach().reshape(-1, 1).float()
+        stats = torch.cat(
+            [
+                avg,
+                h.std(2),
+                target - avg,
+                old * 0.1,
+                p.mean((2, 3)),
+                s.mean((2, 3)),
+                evidence.amax((2, 3)),
+            ],
+            1,
+        )
+        score = self.det(stats).float() + 0.08 * old
+        return out, score.flatten(), evidence
+
+
+class NativeHead(nn.Module):
+    """Fully convolutional local residual extraction before image resizing."""
+
+    def __init__(self):
+        super().__init__()
+        self.noise = Noise()
+        self.relative = nn.InstanceNorm2d(96, affine=True)
+        self.refine = nn.Sequential(conv(192, 144), Res(144), Res(144), Res(144))
+        self.context = nn.Sequential(conv(144, 192, s=2), Res(192), Res(192), Res(192))
+        self.merge = nn.Sequential(conv(336, 128, 1), Res(128), Res(128))
+        self.evidence = nn.Conv2d(128, 1, 1)
+        self.reduce = conv(384, 32, 1)
+        self.fusion = nn.Sequential(
+            conv(168, 96), Res(96), Res(96), nn.Conv2d(96, 2, 1)
+        )
+        self.detector = nn.Sequential(
+            nn.Linear(128 * 3 + 4, 192),
+            nn.LayerNorm(192),
+            nn.SiLU(),
+            nn.Dropout(0.15),
+            nn.Linear(192, 1),
+        )
+        nn.init.zeros_(self.fusion[-1].weight)
+        nn.init.zeros_(self.fusion[-1].bias)
+
+    def residual(self, x):
+        return self.noise(x)
+
+    def feature(self, x):
+        h, w = x.shape[-2:]
+        if h % 16 or w % 16:
+            x = F.pad(x, (0, (-w) % 16, 0, (-h) % 16), mode="reflect")
+        feat = self.residual(x)
+        local = self.refine(
+            torch.cat([feat, self.relative(feat.float()).to(feat.dtype)], dim=1)
+        )
+        deep = self.context(local)
+        spatial = self.merge(
+            torch.cat(
+                [
+                    local,
+                    F.interpolate(
+                        deep,
+                        size=local.shape[-2:],
+                        mode="bilinear",
+                        align_corners=False,
+                    ),
+                ],
+                dim=1,
+            )
+        )
+        return resize(spatial[:, :, : round(h / 8), : round(w / 8)], 64)
+
+    def forward(self, x, z, e):
+        if isinstance(x, list):
+            # Same network for all sizes. Only shape determines which samples may be batched.
+            items = {}
+            for i, a in enumerate(x):
+                items.setdefault(a.shape[-2:], []).append(i)
+            groups = []
+            ids = []
+            for k, v in items.items():
+                groups.append(self.feature(torch.cat([x[i] for i in v])))
+                ids.extend(v)
+            h = torch.cat(groups)[np.argsort(ids).tolist()]
+        else:
+            h = self.feature(x)
+        evidence = self.evidence(h).float()
+        b = self.reduce(e["forensic_features"].detach())
+        base = F.avg_pool2d(z.detach().float(), 8)
+        coarse = F.avg_pool2d(e["coarse_mask"].detach().float(), 4)
+        p = base.sigmoid()
+        q = coarse.sigmoid()
+        s = evidence.sigmoid()
+        guide = torch.cat(
+            [base * 0.18, coarse * 0.2, evidence * 0.2, p, q, s, p - s, q - s], 1
+        )
+        residual, w = (
+            self.fusion(torch.cat([h, b, guide.to(h.dtype)], 1)).float().chunk(2, 1)
+        )
+        mix = resize(w - 1.8, 512).sigmoid()
+        pred = (1 - mix) * z + mix * resize(evidence, 512) + resize(residual, 512)
+        cf = h.float().flatten(2)
+        fg = (cf @ evidence.flatten(2).softmax(2).transpose(1, 2)).squeeze(2)
+        avg = cf.mean(2)
+        old = e["detection_logit"].detach().float().reshape(-1, 1)
+        descriptor = torch.cat(
+            [
+                avg,
+                cf.std(2),
+                fg - avg,
+                old * 0.1,
+                p.mean((2, 3)),
+                s.mean((2, 3)),
+                evidence.amax((2, 3)),
+            ],
+            dim=1,
+        )
+        score = self.detector(descriptor).float() + 0.05 * old
+        return pred.float(), score.flatten(), evidence
+
+
+def basis():
+    """Orthonormal 8x8 DCT-II, excluding DC, projected into three color channels."""
+    u = torch.arange(8, dtype=torch.float64)
+    d = torch.cos(math.pi / 8 * (u[None, :] + 0.5) * u[:, None]) * 0.5
+    d[0] /= math.sqrt(2)
+    transform = torch.kron(d, d)[1:]
+    color = torch.tensor(
+        [
+            [0.299, 0.587, 0.114],
+            [-0.168736, -0.331264, 0.5],
+            [0.5, -0.418688, -0.081312],
+        ],
+        dtype=torch.float64,
+    )
+    return torch.kron(color, transform).float()
+
+
+class Frequency(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("basis", basis(), persistent=False)
+        self.input = nn.Sequential(conv(189 * 2 + 3 * 8, 96, 1), Res(96), Res(96))
+        self.relative = nn.InstanceNorm2d(96, affine=True)
+        self.proj = nn.Sequential(
+            conv(192, 128, 1), Res(128), conv(128, 96, 1, act=False)
+        )
+        nn.init.constant_(self.proj[-1][1].weight, 0.15)
+
+    def describe(self, x):
+        n, _, h, w = x.shape
+        with torch.autocast("cuda", enabled=False):
+            # Keep the unscaled JPEG coefficient units. The first layer is fixed.
+            pixels = F.pixel_unshuffle(x.float() * 255 - 128, 8)
+            ac = F.linear(pixels.permute(0, 2, 3, 1), self.basis)
+            mag = ac.abs().view(n, h // 8, w // 8, 3, 63)
+            # Fraction of blank AC bins, near quantization multiples and high-band energy.
+            small = [torch.exp(-mag * k).mean(-1) for k in (0.2, 1.0, 3.0)]
+            for k in (1.0, 2.0, 4.0, 8.0):
+                z = mag / k
+                small.append((z - z.round()).abs().mean(-1))
+            small.append(mag[..., 31:].mean(-1).log1p())
+            x = torch.cat([torch.asinh(ac / 4), torch.log1p(ac.abs()), *small], -1)
+            return x.permute(0, 3, 1, 2)
+
+    def forward(self, x):
+        h = self.input(self.describe(x))
+        return self.proj(torch.cat([h, self.relative(h.float()).to(h.dtype)], 1))
+
+
+class SpectralHead(NativeHead):
+    """Use the same guide and output heads with additional 8x8 frequency evidence."""
+
+    def __init__(self):
+        super().__init__()
+        self.frequency = Frequency()
+
+    def residual(self, x):
+        return self.noise(x) + self.frequency(x)
+
+
+class BoundaryHead(SpectralHead):
+    def __init__(self):
+        super().__init__()
+        self.detail = nn.Sequential(conv(12, 32), conv(32, 48, s=2), Res(48))
+        self.project_guide = nn.Sequential(conv(384, 16, 1), Res(16))
+        self.spatial = nn.Sequential(conv(80, 64), Res(64), Res(64))
+        self.context_mask = nn.Sequential(conv(64, 80, s=2), Res(80), Res(80))
+        self.out = nn.Sequential(
+            conv(144, 64, 1), Res(64), nn.Conv2d(64, 8, 1), nn.PixelShuffle(2)
+        )
+        self.confidence = nn.Sequential(
+            nn.Linear(80 * 3 + 5, 128),
+            nn.LayerNorm(128),
+            nn.SiLU(),
+            nn.Dropout(0.1),
+            nn.Linear(128, 1),
+        )
+        for layer in (self.out[-2], self.confidence[-1]):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    @staticmethod
+    def photo(x):
+        v = (
+            torch.cat([resize(item, 256) for item in x])
+            if isinstance(x, list)
+            else resize(x, 256)
+        )
+        grad = v - F.avg_pool2d(v, 3, 1, 1, count_include_pad=False)
+        diff = v - F.avg_pool2d(v, 11, 1, 5, count_include_pad=False)
+        return torch.cat(
+            [
+                v - 0.5,
+                torch.asinh(40 * grad),
+                torch.asinh(12 * diff),
+                torch.asinh(40 * grad.abs()),
+            ],
+            1,
+        )
+
+    def forward(self, x, z, e):
+        local, d, aux = super().forward(x, z, e)
+        image = self.detail(self.photo(x))
+        base = F.avg_pool2d(z.float(), 4)
+        estimates = torch.cat(
+            [
+                base,
+                F.avg_pool2d(local, 4),
+                resize(aux, 128),
+                F.avg_pool2d(e["coarse_mask"].detach().float(), 2),
+            ],
+            1,
+        )
+        probs = estimates.sigmoid()
+        guide = torch.cat(
+            [
+                estimates * 0.2,
+                probs,
+                probs * (1 - probs),
+                probs - F.avg_pool2d(probs, 7, 1, 3, count_include_pad=False),
+            ],
+            1,
+        )
+        b = resize(self.project_guide(e["forensic_features"].detach()), 128)
+        h = self.spatial(torch.cat([image, guide.to(image.dtype), b], 1))
+        f = self.context_mask(h)
+        delta, mix = self.out(torch.cat([h, resize(f, 128)], 1)).float().chunk(2, 1)
+        # Learn a soft interpolation with the original decoder plus a bounded correction.
+        w = resize(mix - 1.75, 512).sigmoid()
+        out = w * z.float() + (1 - w) * local + resize(3 * torch.tanh(delta / 3), 512)
+        weights = F.avg_pool2d(out, 8).flatten(2).softmax(-1)
+        feat = f.float().flatten(2)
+        fg = (feat @ weights.transpose(1, 2)).squeeze(2)
+        avg = feat.mean(2)
+        vec = torch.cat(
+            [avg, feat.std(2), fg - avg, probs.mean((2, 3)), d[:, None] * 0.2], 1
+        )
+        score = d + self.confidence(vec).float().flatten()
+        return out, score, aux
+
+
+class Quality(nn.Module):
+    def __init__(self, config=None):
+        super().__init__()
+        self.register_buffer("luma", basis()[:63], persistent=False)
+        yy, xx = torch.meshgrid(torch.arange(8), torch.arange(8), indexing="ij")
+        band = (xx + yy).flatten()[1:]
+        for i, (a, b) in enumerate([(1, 3), (4, 6), (7, 9), (10, 14)]):
+            self.register_buffer(
+                f"band{i}", torch.where((band >= a) & (band <= b))[0], persistent=False
+            )
+        if config is not None:
+            for k in ("weight", "intercept"):
+                self.register_buffer(k, torch.as_tensor(config[k], dtype=torch.float32))
+
+    def features(self, x):
+        with torch.autocast("cuda", enabled=False):
+            h, w = x.shape[-2:]
+            x = x[:, :, : h // 8 * 8, : w // 8 * 8]
+            x = F.pixel_unshuffle((x.float() - 0.5) * 255, 8)
+            v = F.linear(x.permute(0, 2, 3, 1), self.luma)
+            v = v.flatten(1, 2).abs()
+            out = []
+            for i in range(4):
+                q = v.index_select(2, getattr(self, f"band{i}")).flatten(1)
+                out.append(torch.log1p(q).mean(1))
+                for edge in (0.35, 0.7, 1.6, 2.6, 3.6, 5.0, 8.0, 14.0, 25.0, 50.0):
+                    out.append((q > edge).float().mean(1))
+                for scale in (2.0, 3.0, 5.0, 8.0, 12.0, 20.0):
+                    t = q / scale
+                    out.append((t - t.round()).abs().mean(1))
+            return torch.stack(out, dim=1)
+
+    def forward(self, x):
+        if isinstance(x, list):
+            return torch.cat([self(v) for v in x])
+        f = self.features(x)
+        return ((f * self.weight).sum(1) + self.intercept).sigmoid()
+
+
+def detail_weight(x):
+    # The diagonal Haar residual decays rapidly in images that were upsampled.
+    def energy(t):
+        r = (
+            t[:, :, ::2, ::2]
+            + t[:, :, 1::2, 1::2]
+            - t[:, :, 1::2, ::2]
+            - t[:, :, ::2, 1::2]
+        )
+        return r.abs().mean((1, 2, 3))
+
+    ratio = energy(x) / energy(F.avg_pool2d(x, 2)).clamp_min(1e-5)
+    return ((ratio - 0.315) / 0.13).clamp(0, 1)
+
+
+def constrain(pred, score, detail, spec):
+    """Bound the probability of a pixel being edited by that of an edit occurring."""
+    if "presence" not in spec:
+        return pred, score
+    cfg = spec["presence"]
+    low, high = cfg["offset"]
+    u = cfg["head_fraction"]
+    peak = pred.flatten(1).amax(1)
+    s = u * score + (1 - u) * peak + (1 - detail) * low + detail * high
+    return torch.minimum(pred, s[:, None, None, None]), s
+
+
+def blend(
+    x,
+    mask_logits,
+    scores,
+    mask_w,
+    score_w,
+    release_z=None,
+    bias=(0.0, 0.0),
+    joint=False,
+):
+    # Weight rows describe low and high detail, with continuous interpolation in between.
+    a = detail_weight(x)
+    wm, ws = (w[0] + a[:, None] * (w[1] - w[0]) for w in (mask_w, score_w))
+    z = sum(
+        w[:, None, None, None] * v
+        for w, v in zip(wm.unbind(1), mask_logits, strict=True)
+    )
+    d = (ws * scores).sum(1) + (1 - a) * bias[0] + a * bias[1]
+    if joint:
+        # P(pixel altered) = P(any edit) P(pixel altered | any edit).
+        # This is a separate calibration variant. Keep the raw mask as the default.
+        b = d[:, None, None, None]
+        z = z + b - torch.logaddexp(torch.zeros_like(b), torch.logaddexp(z, b))
+    return z, d, a
+
+
+def weighted_logits(maps, coeff):
+    items = [w * t for w, t in zip(coeff, maps, strict=True) if w != 0]
+    assert items and min(coeff) >= 0
+    return sum(items) / sum(coeff)
+
+
+def adjust_compression(baseline, logits, amount, cfg):
+    enhanced = weighted_logits([baseline, *logits], cfg["coeff"]) + cfg["bias"]
+    return baseline + amount[:, None, None, None] * (enhanced - baseline)
+
+
+def transform(t, i, n, undo=False):
+    if isinstance(t, (list, tuple)):
+        return [transform(v, i, n, undo) for v in t]
+    if t is None or i == 0:
+        return t
+    if i >= 4 and not undo:
+        t = t.transpose(-1, -2)
+    dims = [-1] if n == 2 else [j - 2 for j in range(2) if i & (1 << j)]
+    if dims:
+        t = t.flip(dims)
+    if i >= 4 and undo:
+        t = t.transpose(-1, -2)
+    return t
+
+
+class FLAMERefinement(nn.Module):
+    """Seven learned branches on the same frozen FLAME features, with two RGB views."""
+
+    def __init__(self):
+        super().__init__()
+        self.heads = nn.ModuleList([
+            LocalEvidence(high=True), Fusion(high=True), LocalEvidence(), Fusion(),
+            LocalEvidence(high=True), NativeHead(), BoundaryHead(),
+        ])
+        self.heads.to(memory_format=torch.channels_last)
+        self.quality = Quality(dict(weight=[0.0] * 68, intercept=0.0))
+        self.register_buffer("mask_w", torch.zeros(2, 8))
+        self.register_buffer("det_w", torch.zeros(2, 8))
+        self.spec = {'bias': [1.0, 0.75],
+         'presence': {'offset': [0, -0.5], 'head_fraction': 0.55},
+         'compressed': {'bias': 1.0, 'coeff': [1, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1]}}
+
+    def forward(self, backbone, x, streams, output_extras):
+        # test.py and test_dataset.py generate both auxiliary views from the
+        # full-resolution RGB. Tensor-only callers may supply just the RGB.
+        if streams and len(streams) >= 2 and streams[0].shape[-2:] == (1024, 1024):
+            hi = streams[0]
+            grid = streams[1] if len(streams) == 2 else streams[1:]
+        else:
+            hi = resize(x, 1024)
+            grid = x if min(x.shape[-2:]) >= 128 and max(x.shape[-2:]) <= 512 else resize(x, 384)
+        if x.shape[-2:] != (512, 512):
+            x = resize(x, 512)
+        logits, scores = [], []
+        for view in range(2):
+            t, h, g = transform([x, hi, grid], view, 2)
+            z, extras = backbone(t, output_extras=True)
+            if view == 0:
+                original = extras
+            masks = [z.float()]
+            det = [extras["detection_logit"].float().flatten()]
+            for head, rgb in zip(self.heads, (h, h, t, t, h, g, g), strict=True):
+                mask, score, _ = head(rgb, z, extras)
+                masks.append(mask.float())
+                det.append(score.float())
+            logits.append(transform(torch.stack(masks, 1), view, 2, True))
+            scores.append(torch.stack(det, 1))
+        maps = torch.stack(logits).mean(0).unbind(1)
+        d = torch.stack(scores).mean(0)
+        pred, s, a = blend(x, maps, d, self.mask_w, self.det_w, bias=self.spec["bias"])
+        _, s = constrain(pred, s, a, self.spec)
+        amount = self.quality(grid) * (1 - a)
+        pred = adjust_compression(pred, maps, amount, self.spec["compressed"])
+        pred = torch.minimum(pred, s[:, None, None, None])
+        if not output_extras:
+            return pred
+        return pred, {
+            **original,
+            "detection_logit": s[:, None],
+            "peak_detection_logit": pred.flatten(1).amax(1, keepdim=True),
+        }

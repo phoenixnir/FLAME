@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Utility helpers for experiment naming and dataloader collation."""
 
 from __future__ import annotations
@@ -32,7 +33,7 @@ def get_param_strings() -> List[str]:
         "train_sam_iou", "img_size", "mult-edit-data-root", "use_multi_edit_only",
         "downscale", "lambda-iou", "use-ema", "use-ema", "lambda-iou", "scheduler-type", "ema-decay",
         "lambda_iou", "use_ema", "scheduler_type", "ema_decay", "authentic_source_dir", "weight_decay",
-        "authentic_ratio", "pretrained_checkpoint", "checkpoint_path", "resume_checkpoint",
+        "authentic_ratio", "pretrained_checkpoint", "checkpoint_path", "resume_checkpoint", "checkpoint_data",
     }
 
     param_strings = []
@@ -116,6 +117,10 @@ def custom_collate_fn(batch: List[Dict]) -> Dict[str, Any]:
                     # Pad with the last available stream if needed
                     stream_batch.append(item['streams'][-1])
 
+            # Preserve individual pixel grids when the native widths or heights differ.
+            if stream_idx == 1 and len({x.shape for x in stream_batch}) > 1:
+                collated_streams.extend(x.unsqueeze(0) for x in stream_batch)
+                continue
             try:
                 collated_streams.append(torch.stack(stream_batch))
             except RuntimeError:

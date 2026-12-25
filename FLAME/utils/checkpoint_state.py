@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Checkpoint snapshot helpers.
 
 PyTorch ``state_dict()`` values share storage with the live module.  Training
@@ -39,6 +40,11 @@ def _trainable_state_dict(model: nn.Module) -> OrderedDict[str, Any]:
         if getattr(param, "requires_grad", False)
     }
     full_state = model.state_dict()
+    if hasattr(model, "v2s"):
+        # Continuation snapshots need the FLAME stem and all branch BN buffers.
+        return OrderedDict((k, v) for k, v in full_state.items()
+                           if not k.startswith(("encoder.", "decoder.", "sam_prompt_encoder."))
+                           or k in trainable_names or k.startswith("decoder.iou_prediction_head."))
     return OrderedDict((name, value) for name, value in full_state.items() if name in trainable_names)
 
 
@@ -78,6 +84,8 @@ def load_matching_state_dict(model: nn.Module, state_dict: Mapping[str, Any]) ->
     compatible pretrained weights and reports skipped tensors.
     """
 
+    if any(k.startswith("v2s.") for k in state_dict) and hasattr(model, "enable_v2s"):
+        model.enable_v2s()
     current = model.state_dict()
     filtered = OrderedDict()
     skipped_shape_mismatch: list[str] = []

@@ -1,8 +1,19 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Utilities for SAM2 configuration handling in FLAME."""
 
 from __future__ import annotations
 
 import os
+import sys
+from importlib.util import find_spec
+from pathlib import Path
+
+_sam2 = find_spec("sam2")
+if _sam2 is None or _sam2.origin is None:
+    _checkout = Path(__file__).resolve().parents[3] / "sam2"
+    if (_checkout / "sam2" / "build_sam.py").is_file():
+        sys.path.insert(0, str(_checkout))
+from sam2.utils.transforms import SAM2Transforms
 import hydra
 from hydra import initialize
 

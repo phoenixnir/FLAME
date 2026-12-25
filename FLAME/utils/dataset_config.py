@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Dataset configuration utilities for FLAME training."""
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ class DatasetConfig:
     perturbation_type: Optional[str] = None
     perturbation_intensity: Optional[float] = None
     authentic_source_dir: Optional[str] = None  # Optional; authentic images use dataset root/source
+    mask_binarize_threshold: Optional[float] = None  # Nullable field in the released default JSON
 
 
 @dataclass

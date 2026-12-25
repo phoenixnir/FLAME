@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Dataset helpers for assembling localized forgery training samples."""
 
 from __future__ import annotations
@@ -11,7 +12,7 @@ import numpy as np
 import torch
 import torchvision.transforms.functional as TF
 from PIL import Image
-from sam2.utils.transforms import SAM2Transforms
+from .sam_utils import SAM2Transforms
 from torch.utils.data import Dataset
 
 from .perturbations import apply_blur_to_image
@@ -54,6 +55,7 @@ class LocalForgeryDataset(Dataset):
         """
         self.root = root_dir
         self.img_size = img_size
+        self.multiscale = False
         self.global_img_size = int(global_img_size)
         self.allow_multiple_targets = allow_multiple_targets
         self.is_training = is_training
@@ -87,6 +89,20 @@ class LocalForgeryDataset(Dataset):
         
         # Combine and shuffle samples
         self._combine_samples()
+
+    @staticmethod
+    def rgb_tensor(rgb):
+        # CUDA division by 255 uses the FP32 reciprocal. Preserve the same
+        # rounding for all 256 values when these views are built on the CPU.
+        return TF.pil_to_tensor(rgb).contiguous().float().mul_(1.0 / 255.0)
+
+    @staticmethod
+    def detail_streams(rgb):
+        """Both grids are sampled directly from the input, before the 512px resize."""
+        high = rgb.resize((1024, 1024), Image.Resampling.BILINEAR)
+        if max(rgb.size) > 512 or min(rgb.size) < 128:
+            rgb = rgb.resize((384, 384), Image.Resampling.LANCZOS)
+        return [LocalForgeryDataset.rgb_tensor(x) for x in (high, rgb)]
 
     def _compute_perturbation_params(self):
         """Compute specific perturbation parameters based on intensity (0-1.5)"""
@@ -494,6 +510,8 @@ class LocalForgeryDataset(Dataset):
             num_authentic_needed = int(num_forgery * self.authentic_ratio / (1 - self.authentic_ratio))
         
         # Sample authentic images
+        if not num_authentic_needed:
+            return
         if len(authentic_files) >= num_authentic_needed:
             if self.is_training:
                 # Random sampling for training
@@ -628,7 +646,7 @@ class LocalForgeryDataset(Dataset):
         # SAM2/ImageNet-normalized for legacy compatibility, while
         # ``local_patch_raw`` keeps the exact resized/cropped RGB patch in
         # [0, 1] for the paper-style LAD operator.
-        orig_tensor = TF.to_tensor(tgt_img)
+        orig_tensor = self.rgb_tensor(tgt_img) if self.multiscale else TF.to_tensor(tgt_img)
         local_patch_raw = orig_tensor
         if local_transforms is not None:
             orig_out = local_transforms.transforms(orig_tensor).unsqueeze(0).squeeze(0)
@@ -643,8 +661,8 @@ class LocalForgeryDataset(Dataset):
         else:
             src_out = src_tensor
         
-        # Ferret-SAM doesn't use perturbation streams
-        streams_transformed = []
+        rgb = tgt_img_pil if not self.is_training or self.force_resize else tgt_img
+        streams_transformed = self.detail_streams(rgb) if self.multiscale else []
         
         result = {
             "orig": orig_out,                 # Training: normalized crop | Inference: raw full image
@@ -775,7 +793,7 @@ class LocalForgeryDataset(Dataset):
             # target patch separately so LAD is trained in the same [0, 1]
             # RGB space used by validation/inference and described in the
             # paper.  ``orig_out`` remains normalized for legacy callers.
-            orig_tensor = TF.to_tensor(tgt_img)
+            orig_tensor = self.rgb_tensor(tgt_img) if self.multiscale else TF.to_tensor(tgt_img)
             local_patch_raw = orig_tensor
             if local_transforms is not None:
                 orig_out = local_transforms.transforms(orig_tensor).unsqueeze(0).squeeze(0)
@@ -788,8 +806,8 @@ class LocalForgeryDataset(Dataset):
             else:
                 src_out = src_tensor
 
-            # Ferret-SAM doesn't use perturbation streams
-            streams_transformed = []
+            rgb = tgt_img_pil_full if not self.is_training or self.force_resize else tgt_img
+            streams_transformed = self.detail_streams(rgb) if self.multiscale else []
 
             # 8) Convert mask→binary, combine diff+nonliteral
             mask_rgba = np.array(mask_img)

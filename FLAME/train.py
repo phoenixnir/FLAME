@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Training script for the FLAME forgery localization model."""
 
 from __future__ import annotations
@@ -65,7 +66,34 @@ from utils.metrics import sigmoid_focal_loss, dice_loss
 from utils.metrics import plot_all_metrics
 from utils.validate import validate
 from utils.checkpoint_state import build_checkpoint_payload, load_matching_state_dict
-from utils.live_reload_diagnostics import compare_models_on_batches
+
+@torch.no_grad()
+def compare_models_on_batches(*, live_model, reload_model, loader, device, num_batches, amp):
+    """Compare the saved model to the in-memory model on the very same RGB batches."""
+    maxima = {}
+    count = 0
+    for batch in loader:
+        if not batch:
+            continue
+        x = select_local_input(batch).to(device)
+        views = [view.to(device) for view in batch["streams"]]
+        with torch.autocast(device.type, enabled=amp and device.type == "cuda"):
+            a, ea = live_model(x, views, output_extras=True)
+            b, eb = reload_model(x, views, output_extras=True)
+        for name, first, second in (
+            ("logits", a, b),
+            ("probs", a.float().sigmoid(), b.float().sigmoid()),
+            ("coarse_mask", ea.get("coarse_mask"), eb.get("coarse_mask")),
+            ("detection_logit", ea.get("detection_logit"), eb.get("detection_logit")),
+        ):
+            if first is not None and second is not None:
+                difference = (first.float() - second.float()).abs().max().item()
+                maxima[name] = max(maxima.get(name, 0.0), difference)
+        count += 1
+        if count >= num_batches:
+            break
+    return {"batches": count, "tensors": {k: {"max_abs": v} for k, v in maxima.items()}}
+
 
 def get_max_streams() -> int:
     """
@@ -179,6 +207,8 @@ def collect_trainable_params(
     When ``freeze_ferret_unet_only`` is enabled, only the residual-only U-Net
     prompt branch remains trainable, preserving the legacy prompt generator.
     """
+    if hasattr(model, "v2s"):
+        return [p for p in model.v2s.parameters() if p.requires_grad]
     trainable_params: List[nn.Parameter] = []
 
     adapters = getattr(model, "adapters", None)
@@ -518,7 +548,8 @@ def train_epoch(
 
     stats_ema_alpha = 0.05
     pbar = tqdm.tqdm(loader, desc=f"Training Epoch {epoch}/{total_epochs}", leave=False)
-    scaler = torch.amp.GradScaler()
+    use_bf16 = hasattr(model, "v2s") and device.type == "cuda" and torch.cuda.is_bf16_supported()
+    scaler = torch.amp.GradScaler(enabled=device.type == "cuda" and not use_bf16)
 
     for batch_idx, batch in enumerate(pbar):
         # Skip the first batch to avoid issues with incomplete batches
@@ -556,7 +587,10 @@ def train_epoch(
             tgt = torch.nan_to_num(tgt, nan=0.0, posinf=1.0, neginf=0.0)
             
         # Forward pass with automatic mixed precision
-        with torch.amp.autocast(device_type=device.type):
+        with torch.amp.autocast(
+            device_type=device.type, enabled=device.type == "cuda",
+            dtype=torch.bfloat16 if use_bf16 else torch.float16,
+        ):
             if global_image is not None and norm_coords is not None:
                 logits, extras = model(
                     orig,
@@ -2973,6 +3007,38 @@ def main(
     if sam_ckpt is None:
         sam_ckpt = "sam2configs/sam2.1_hiera_base_plus.pt"
 
+    checkpoint_data: Optional[Dict[str, Any]] = None
+    if resume_checkpoint:
+        if os.path.exists(resume_checkpoint):
+            logger.info("Loading checkpoint from %s", resume_checkpoint)
+            # Keep resumed checkpoints on CPU until tensors are selectively
+            # copied into the model.  Loading a full SAM checkpoint directly
+            # to CUDA duplicates several GB of weights before model
+            # construction and makes concurrent diagnostics unnecessarily
+            # fragile.
+            checkpoint_data = torch.load(resume_checkpoint, map_location="cpu", weights_only=False)
+            logger.info(
+                "Checkpoint metadata | epoch=%s score=%s",
+                checkpoint_data.get("epoch"),
+                checkpoint_data.get("score"),
+            )
+        else:
+            logger.warning("Checkpoint %s not found; starting from scratch", resume_checkpoint)
+
+    # The original README passes the path to the bundled Hydra config.
+    if os.path.basename(sam_config) == "sam2.1_hiera_b+.yaml":
+        sam_config = os.path.basename(sam_config)
+    if not os.path.isabs(sam_ckpt) and not os.path.isfile(sam_ckpt):
+        sam_ckpt = os.path.join(os.path.dirname(os.path.abspath(__file__)), sam_ckpt)
+    continued = checkpoint_data is not None and any(
+        k.startswith("v2s.") for k in checkpoint_data.get("model", {})
+    )
+    if continued:
+        forensic_operator = "lad_multi"
+        lad_multi_taus = "0.016,0.032,0.064,0.128"
+        if img_size != 512:
+            raise ValueError("FLAME-v2s requires --img_size 512.")
+
     # Generate experiment name with timestamp and create directories
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     param_strings = get_param_strings()
@@ -2985,7 +3051,7 @@ def main(
     final_logit_oracle_thresholds = parse_float_list(final_logit_calibrator_oracle_thresholds)
     
     # Enable detection probe when authentic_ratio > 0
-    use_detection_probe = authentic_ratio > 0.0
+    use_detection_probe = continued or authentic_ratio > 0.0
     
     logger.info("Running experiment: %s", experiment_name)
     logger.info(
@@ -3396,23 +3462,13 @@ def main(
         len(train_dataset),
         len(val_dataset) if val_dataset else 0,
     )
-    checkpoint_data: Optional[Dict[str, Any]] = None
-    if resume_checkpoint:
-        if os.path.exists(resume_checkpoint):
-            logger.info("Loading checkpoint from %s", resume_checkpoint)
-            # Keep resumed checkpoints on CPU until tensors are selectively
-            # copied into the model.  Loading a full SAM checkpoint directly
-            # to CUDA duplicates several GB of weights before model
-            # construction and makes concurrent diagnostics unnecessarily
-            # fragile.
-            checkpoint_data = torch.load(resume_checkpoint, map_location="cpu", weights_only=False)
-            logger.info(
-                "Checkpoint metadata | epoch=%s score=%s",
-                checkpoint_data.get("epoch"),
-                checkpoint_data.get("score"),
-            )
-        else:
-            logger.warning("Checkpoint %s not found; starting from scratch", resume_checkpoint)
+    if continued:
+        # Adapt to the existing FLAME dataset layout and keep the auxiliary views
+        # aligned with the resized target or selected training crop.
+        for collection in (train_dataset, val_dataset):
+            for subset in getattr(collection, "datasets", ()):
+                subset.multiscale = True
+
     # Initialize Ferret-SAM model
     model = ForgeryLocalizer(
         sam_config=sam_config,
@@ -3476,7 +3532,11 @@ def main(
         load_report = load_matching_state_dict(model, checkpoint_data["model"])
         logger.info("Loaded %s matching checkpoint tensors into model.", load_report["loaded"])
         if load_report["missing_keys"]:
-            logger.warning("Missing keys when loading checkpoint: %s", load_report["missing_keys"])
+            if continued and all(k.startswith(("encoder.", "decoder.", "sam_prompt_encoder."))
+                                 for k in load_report["missing_keys"]):
+                logger.info("Retained %d frozen SAM2 tensors.", len(load_report["missing_keys"]))
+            else:
+                logger.warning("Missing keys when loading checkpoint: %s", load_report["missing_keys"])
         if load_report["unexpected_keys"]:
             logger.warning("Unexpected keys when loading checkpoint: %s", load_report["unexpected_keys"])
         if load_report["skipped_shape_mismatch"]:

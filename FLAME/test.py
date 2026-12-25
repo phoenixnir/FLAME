@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Test script for evaluating a trained FLAME forgery localizer model on a single image."""
 
 from __future__ import annotations
@@ -107,72 +108,9 @@ def load_and_initialize_model(
     Returns:
         Initialized ForgeryLocalizer model
     """
-    model_config = config['model_config']
-    sam_config_dict = config['sam_config']
-    data_config = config['data_config']
-    
-    # Get max_streams from configuration
-    contrastive_blur = model_config.get('contrastive_blur', False)
-    perturbation_type = data_config.get('perturbation_type', 'none')
-    max_streams = get_max_streams(contrastive_blur, perturbation_type)
-    
-    # Determine use_detection_probe based on authentic_ratio
-    authentic_ratio = data_config.get('authentic_ratio', 0.0)
-    use_detection_probe = authentic_ratio > 0.0
-    
-    logger.info(f"Initializing model with max_streams={max_streams}, use_detection_probe={use_detection_probe}")
-    
-    # Get the directory of the test script to resolve relative paths
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    
-    # Get SAM config and checkpoint from config dictionary
-    sam_config_dict = config.get('sam_config', {})
-    sam_config_file = sam_config_dict.get('sam_config_file', 'sam2.1_hiera_b+.yaml')
-    
-    # Manually construct the correct sam_checkpoint path
-    sam_checkpoint = os.path.join(script_dir, 'sam2configs/sam2.1_hiera_base_plus.pt')
-    
-    logger.info(f"SAM config: {sam_config_file}")
-    logger.info(f"SAM checkpoint: {sam_checkpoint}")
-    
-    # Initialize model
-    model = ForgeryLocalizer(
-        sam_config=sam_config_file,
-        sam_checkpoint=sam_checkpoint,
-        prompt_dim=model_config['prompt_dim'],
-        downscale=model_config['downscale'],
-        train_sam_iou=model_config.get('train_sam_iou', True),
-        dropout_rate=model_config['dropout_rate'],
-        use_detection_probe=use_detection_probe,
-    ).to(device)
-    
-    # Load checkpoint
-    logger.info(f"Loading checkpoint from {checkpoint_path}")
-    checkpoint_data = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    
-    if "model" in checkpoint_data:
-        missing_keys, unexpected_keys = model.load_state_dict(checkpoint_data["model"], strict=False)
-        if missing_keys:
-            logger.warning(f"Missing keys when loading checkpoint: {missing_keys}")
-        if unexpected_keys:
-            logger.warning(f"Unexpected keys when loading checkpoint: {unexpected_keys}")
-    else:
-        # Checkpoint might be just the state dict
-        missing_keys, unexpected_keys = model.load_state_dict(checkpoint_data, strict=False)
-        if missing_keys:
-            logger.warning(f"Missing keys when loading checkpoint: {missing_keys}")
-        if unexpected_keys:
-            logger.warning(f"Unexpected keys when loading checkpoint: {unexpected_keys}")
-    
-    logger.info(f"Loaded checkpoint - epoch: {checkpoint_data.get('epoch', 'N/A')}, score: {checkpoint_data.get('score', 'N/A')}")
-    
-    # Set model to eval mode
-    model.eval()
-    model.encoder.eval()
-    model.decoder.eval()
-    model.sam_prompt_encoder.eval()
-    
-    return model
+    # Use the same LAD operator, resolution, and trainable-only load as the evaluator.
+    from test_dataset import load_and_initialize_model as load
+    return load(config, checkpoint_path, device)
 
 
 def create_temp_dataset_structure(
@@ -257,14 +195,12 @@ def load_sample_from_dataset(
             root_dir=temp_dir,
             img_size=img_size,
             allow_multiple_targets=False,
-            contrastive_blur=contrastive_blur,
-            is_training=False,  # Use validation mode (center crop)
-            perturbation_type=perturbation_type,
-            perturbation_intensity=perturbation_intensity,
+            is_training=False,
             authentic_ratio=0.0,
             authentic_source_dir=None,
         )
         
+        dataset.multiscale = True
         # Get the single sample
         if len(dataset) == 0:
             raise ValueError("Dataset is empty - check image paths")
@@ -389,7 +325,10 @@ def visualize_results(
         plt.savefig(save_path, dpi=150, bbox_inches='tight')
         logger.info(f"Saved visualization to {save_path}")
     
-    plt.show()
+    if save_path:
+        plt.close(fig)
+    else:
+        plt.show()
 
 
 def compute_metrics(prediction: np.ndarray, ground_truth: np.ndarray) -> Dict[str, float]:
@@ -402,8 +341,8 @@ def compute_metrics(prediction: np.ndarray, ground_truth: np.ndarray) -> Dict[st
     Returns:
         Dictionary of metrics
     """
-    pred_flat = prediction.flatten()
-    gt_flat = ground_truth.flatten()
+    pred_flat = prediction.astype(bool).flatten()
+    gt_flat = ground_truth.astype(bool).flatten()
     
     # Compute IoU
     intersection = np.logical_and(pred_flat, gt_flat).sum()
@@ -433,9 +372,11 @@ def main():
                         help='Path to input image (target/edited image)')
     parser.add_argument('--source', type=str, default=None,
                         help='Path to source image (original unedited image). If not provided, will use target image as source.')
-    parser.add_argument('--model', type=str, required=True,
+    parser.add_argument('--model', type=str,
+                        default=str(Path(__file__).resolve().parent / 'checkpoints' / 'flame_g2_ladmulti_sam2.pth'),
                         help='Path to model checkpoint (.pth file)')
-    parser.add_argument('--config', type=str, required=True,
+    parser.add_argument('--config', type=str,
+                        default=str(Path(__file__).resolve().parent / 'checkpoints' / 'model_params.json'),
                         help='Path to model configuration JSON file')
     parser.add_argument('--mask', type=str, default=None,
                         help='Optional path to ground truth mask for evaluation')
@@ -446,7 +387,10 @@ def main():
     parser.add_argument('--threshold', type=float, default=0.5,
                         help='Threshold for binary prediction (default: 0.5)')
     
+    parser.add_argument('--mask_output', type=str, default=None,
+                        help='Optional path to also save the binary 512px prediction as a PNG')
     args = parser.parse_args()
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
     
     # Setup device
     device = torch.device(args.device)
@@ -494,7 +438,7 @@ def main():
     
     # Run inference
     with torch.no_grad():
-        with torch.amp.autocast(device_type=device.type):
+        with torch.amp.autocast(device_type=device.type, enabled=device.type == "cuda"):
             outputs = model(orig_batch, streams_batch, output_extras=True)
             
             if isinstance(outputs, tuple):
@@ -504,7 +448,8 @@ def main():
                 extras = {}
             
             # Get probability map
-            probs = torch.sigmoid(logits)
+            probs = torch.sigmoid(logits.float())
+            logger.info("Mask peak: %.8f", probs.max().item())
             
             # Get detection probability if available
             detection_prob = None
@@ -524,6 +469,10 @@ def main():
     logger.info(f"Prediction shape: {pred_binary.shape}")
     logger.info(f"Forgery coverage: {pred_binary.sum() / pred_binary.size * 100:.2f}%")
     
+    if args.mask_output:
+        Path(args.mask_output).parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(pred_binary * 255).save(args.mask_output, format="PNG")
+
     # Process ground truth mask from dataset (already at correct size)
     ground_truth = None
     if args.mask:

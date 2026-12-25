@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Test script for evaluating a trained FLAME forgery localizer model on an entire dataset."""
 
 from __future__ import annotations
@@ -193,6 +194,12 @@ class InputPerturbationDataset(Dataset):
         if not sample or sample.get("orig") is None:
             return sample
         sample["orig"] = self._maybe_apply(sample["orig"])
+        if sample.get("streams"):
+            # No auxiliary view may retain an unperturbed copy of the input.
+            from torchvision.transforms.functional import to_pil_image
+            sample["streams"] = LocalForgeryDataset.detail_streams(
+                to_pil_image(sample["orig"].clamp(0, 1))
+            )
         if self.apply_to_source and sample.get("source") is not None:
             sample["source"] = self._maybe_apply(sample["source"])
         return sample
@@ -315,7 +322,10 @@ def load_and_initialize_model(
     if "model" in checkpoint_data:
         report = load_matching_state_dict(model, checkpoint_data["model"])
         if report["missing_keys"]:
-            logger.warning(f"Missing keys when loading checkpoint: {report['missing_keys']}")
+            if hasattr(model, "v2s"):
+                logger.info("Retained %d frozen SAM2 tensors.", len(report["missing_keys"]))
+            else:
+                logger.warning(f"Missing keys when loading checkpoint: {report['missing_keys']}")
         if report["unexpected_keys"]:
             logger.warning(f"Unexpected keys when loading checkpoint: {report['unexpected_keys']}")
         if report["skipped_shape_mismatch"]:
@@ -326,7 +336,10 @@ def load_and_initialize_model(
         # Checkpoint might be just the state dict
         report = load_matching_state_dict(model, checkpoint_data)
         if report["missing_keys"]:
-            logger.warning(f"Missing keys when loading checkpoint: {report['missing_keys']}")
+            if hasattr(model, "v2s"):
+                logger.info("Retained %d frozen SAM2 tensors.", len(report["missing_keys"]))
+            else:
+                logger.warning(f"Missing keys when loading checkpoint: {report['missing_keys']}")
         if report["unexpected_keys"]:
             logger.warning(f"Unexpected keys when loading checkpoint: {report['unexpected_keys']}")
         if report["skipped_shape_mismatch"]:
@@ -338,6 +351,9 @@ def load_and_initialize_model(
         ema_state = checkpoint_data.get("ema")
         if not isinstance(ema_state, dict):
             raise ValueError(f"--use_ema requested, but checkpoint has no EMA state dict: {checkpoint_path}")
+        if hasattr(model, "v2s"):
+            # EMA contains only trained parameters. Retain the loaded stem and buffers.
+            ema_state = {**model.state_dict(), **ema_state}
         report = load_matching_state_dict(model, ema_state)
         logger.info(
             "Overlayed EMA state dict - missing=%d unexpected=%d",
@@ -351,6 +367,8 @@ def load_and_initialize_model(
         if report.get("adapted_shape_mismatch"):
             logger.info(f"Adapted shape-mismatched EMA keys: {report['adapted_shape_mismatch']}")
     
+    if hasattr(model, "v2s"):
+        logger.info("Loaded FLAME-v2s with seven refinement branches.")
     logger.info(f"Loaded checkpoint - epoch: {checkpoint_data.get('epoch', 'N/A')}, score: {checkpoint_data.get('score', 'N/A')}")
     
     # Set model to eval mode
@@ -373,7 +391,8 @@ def create_dataloader(
     input_perturb_source: bool,
     authentic_ratio: float,
     batch_size: int,
-    num_workers: int
+    num_workers: int,
+    multiscale: bool = True,
 ) -> DataLoader:
     """Create a DataLoader for the test dataset.
     
@@ -401,6 +420,7 @@ def create_dataloader(
         authentic_source_dir=None,
     )
 
+    dataset.multiscale = multiscale
     if input_perturbation_type != "none":
         dataset = InputPerturbationDataset(
             dataset,
@@ -426,9 +446,11 @@ def main():
     parser = argparse.ArgumentParser(description='Test FLAME forgery localizer on an entire dataset')
     parser.add_argument('--dataset', type=str, required=True,
                         help='Path to the dataset directory containing source/target/mask subdirectories')
-    parser.add_argument('--model', type=str, required=True,
+    parser.add_argument('--model', type=str,
+                        default=str(Path(__file__).resolve().parent / 'checkpoints' / 'flame_g2_ladmulti_sam2.pth'),
                         help='Path to model checkpoint (.pth file)')
-    parser.add_argument('--config', type=str, required=True,
+    parser.add_argument('--config', type=str,
+                        default=str(Path(__file__).resolve().parent / 'checkpoints' / 'model_params.json'),
                         help='Path to model configuration JSON file')
     parser.add_argument('--output', type=str, default='dataset_results',
                         help='Directory to save visualization results')
@@ -480,6 +502,8 @@ def main():
     # Load model
     model = load_and_initialize_model(config, args.model, device, use_ema=args.use_ema)
     
+    if hasattr(model, "v2s") and args.img_size != 512 and not args.use_tiling:
+        raise ValueError("FLAME-v2s uses --img_size 512. Its extra views are generated automatically.")
     # Get data configuration
     data_config = config['data_config']
     training_config = config['training_config']
@@ -518,7 +542,8 @@ def main():
         input_perturb_source=args.input_perturb_source,
         authentic_ratio=args.authentic_ratio,
         batch_size=args.batch_size,
-        num_workers=args.num_workers
+        num_workers=args.num_workers,
+        multiscale=hasattr(model, "v2s") and not args.use_tiling,
     )
     
     # Run evaluation on the entire dataset
@@ -539,6 +564,8 @@ def main():
         tile_stride=args.tile_stride,
     )
     
+    if hasattr(model, "v2s") and results.get("detection_total") != len(dataloader.dataset):
+        raise RuntimeError("Incomplete FLAME-v2s evaluation. Check the dataset and batch logs.")
     # Save results to JSON file
     results_file = os.path.join(args.output, 'evaluation_results.json')
     with open(results_file, 'w') as f:

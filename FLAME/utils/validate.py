@@ -1,3 +1,4 @@
+# Modified locally for FLAME-v2s. Original project attribution is retained in NOTICE.
 """Validation utilities for evaluating FLAME models."""
 
 from __future__ import annotations
@@ -65,7 +66,8 @@ def validate(
     detection_tn = 0       # True negatives (authentic detected as authentic)
     detection_fp = 0       # False positives (authentic detected as forgery)
     detection_fn = 0       # False negatives (forgery detected as authentic)
-    detection_scores = []  # Detection probabilities for AP
+    detection_scores = []  # Detection scores for AP
+    peak_logits = []
     detection_labels = []  # Detection ground-truth labels for AP
     
     # Dataset-specific metrics
@@ -239,9 +241,14 @@ def validate(
 
                         detection_total += 1
                         dataset_metrics[dataset_name]["detection_total"] += 1
-                        detection_scores.append(detection_prob)
+                        rank_score = detection_prob
+                        if "peak_detection_logit" in extras:
+                            # Use unsaturated logits for AP. Keep the original 0.5 threshold.
+                            peak_logits.append(extras["peak_detection_logit"][i].float().item())
+                            rank_score = detection_logit[i].float().item()
+                        detection_scores.append(rank_score)
                         detection_labels.append(int(detection_gt))
-                        dataset_metrics[dataset_name]["detection_scores"].append(detection_prob)
+                        dataset_metrics[dataset_name]["detection_scores"].append(rank_score)
                         dataset_metrics[dataset_name]["detection_labels"].append(int(detection_gt))
 
                         if detection_pred == detection_gt:
@@ -768,8 +775,18 @@ def validate(
         overall_detection_ap = average_precision_score(detection_labels, detection_scores)
     else:
         overall_detection_ap = 0.0
+    peak_metrics = {}
+    if peak_logits and len(peak_logits) == len(detection_labels):
+        peak_probs = torch.tensor(peak_logits, dtype=torch.float64).sigmoid().numpy()
+        peak_metrics = {
+            "peak_detection_accuracy": float(np.mean((peak_probs > detection_threshold) == detection_labels)),
+            "peak_detection_ap": float(average_precision_score(detection_labels, peak_logits))
+            if len(set(detection_labels)) > 1 else 0.0,
+        }
+        logger.info("Mask peak ACC=%.6f AP=%.6f", *peak_metrics.values())
     return {
-        "iou": mean_iou, 
+        **peak_metrics,
+        "iou": mean_iou,
         "f1": mean_f1,
         "pristine_correct": pristine_correct,
         "pristine_total": pristine_total,
