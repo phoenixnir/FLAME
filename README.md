@@ -2,6 +2,10 @@
 
 This repository contains the FLAME code needed for inference, evaluation, and training.
 
+**Correction Notice**
+
+We have corrected several entries in Tables 1 and 2 of our ICML 2026 paper. These corrections do not affect the paper’s main conclusions. Please refer to the [Correction Notice](https://phoenixnir.github.io/FLAME-Correction/) for details and the revised manuscript.
+
 ## 1. Install
 
 ```bash
